@@ -1,27 +1,642 @@
+"""墨记 —— 极简小说写作 App（预览版 v0.3）
+
+v0.3 修正：
+- 点快捷符号后光标不再自己跳回文末，而是停在插入的符号后面
+
+v0.2 新增：
+- 书名可以随时修改（书架和写作页都能改）
+- 写作页标题下方有一排快捷符号，点一下就插到光标处；符号内容可以自定义
+
+第一次运行会自带一本示例书，可以直接点开体验：
+- 书架：新建小说、改书名、看总字数
+- 写作页：章节切换、章节标题、正文输入、快捷符号、自动保存、实时字数
+
+数据保存在本地 library.json，采用“先写临时文件再替换”的方式，避免写到一半断电把稿子写坏。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import tempfile
+import time
+import uuid
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
+from pathlib import Path
+
 import flet as ft
 
 
-def main(page: ft.Page):
-    page.title = "MyFirstApp"
-    page.vertical_alignment = ft.MainAxisAlignment.CENTER
-    page.horizontal_alignment = ft.CrossAxisAlignment.CENTER
+# ---------------------------------------------------------------- 数据
 
-    greeting = ft.Text("Hello", size=32, weight=ft.FontWeight.BOLD)
+@dataclass
+class Chapter:
+    id: str
+    title: str
+    content: str = ""
+    updated_at: str = ""
 
-    def change_text(e):
-        greeting.value = "你好，世界！"
 
-    page.add(
-        ft.Column(
-            alignment=ft.MainAxisAlignment.CENTER,
-            horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-            spacing=24,
-            controls=[
-                greeting,
-                ft.Button("点我一下", on_click=change_text),
+@dataclass
+class Book:
+    id: str
+    title: str
+    created_at: str = ""
+    chapters: list[Chapter] = field(default_factory=list)
+
+
+def now_iso() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def data_dir() -> Path:
+    """选一个能写的目录存稿子：安卓用 Flet 注入的目录，电脑用用户目录，
+    万一用户目录不可写（公司电脑、OneDrive 出错等）就退到程序旁边或临时目录。"""
+    raw = os.environ.get("FLET_APP_STORAGE_DATA")
+    candidates: list[Path] = []
+    if raw:
+        candidates.append(Path(raw))
+    candidates.append(Path.home() / "MoJiNovel")
+    try:
+        candidates.append(Path(__file__).resolve().parent / "data")
+    except Exception:
+        pass
+    candidates.append(Path(tempfile.gettempdir()) / "MoJiNovel")
+
+    for base in candidates:
+        try:
+            base.mkdir(parents=True, exist_ok=True)
+            return base
+        except OSError:
+            continue
+    raise RuntimeError("找不到可以写入的文件夹，无法保存稿子")
+
+
+LIB_FILE = data_dir() / "library.json"
+SETTINGS_FILE = data_dir() / "settings.json"
+
+# 默认的快捷符号：中文写作最常用的标点
+DEFAULT_SYMBOLS = [
+    "，", "。", "！", "？", "；", "：", "、", "…",
+    "“", "”", "《", "》", "（", "）", "——",
+]
+
+
+def word_count(text: str) -> int:
+    return len(re.sub(r"\s", "", text or ""))
+
+
+def load_symbols() -> list[str]:
+    """读自定义符号。没设置过、或文件坏了，就用默认那套。"""
+    try:
+        raw = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        items = [str(s) for s in raw.get("symbols", []) if str(s).strip()]
+        if items:
+            return items[:60]
+    except Exception:
+        pass
+    return list(DEFAULT_SYMBOLS)
+
+
+def save_symbols(symbols: list[str]) -> None:
+    """符号设置写坏了大不了回到默认，不该影响正文保存，所以这里吞掉错误。"""
+    try:
+        payload = json.dumps({"symbols": symbols}, ensure_ascii=False, indent=2)
+        tmp = SETTINGS_FILE.with_name(SETTINGS_FILE.name + ".tmp")
+        tmp.write_text(payload, encoding="utf-8")
+        os.replace(tmp, SETTINGS_FILE)
+    except OSError:
+        pass
+
+
+def seed_books() -> list[Book]:
+    return [
+        Book(
+            id=uuid.uuid4().hex[:8],
+            title="示例：山海之间",
+            created_at=now_iso(),
+            chapters=[
+                Chapter(
+                    id=uuid.uuid4().hex[:8],
+                    title="第一章 出发",
+                    content=(
+                        "天还没亮，码头上的灯一盏一盏地灭了。\n\n"
+                        "他把最后一只箱子搬上船，回头看了一眼身后的城。"
+                    ),
+                    updated_at=now_iso(),
+                ),
+                Chapter(
+                    id=uuid.uuid4().hex[:8],
+                    title="第二章 海上",
+                    content="风从东南来，带着咸味。",
+                    updated_at=now_iso(),
+                ),
             ],
         )
-    )
+    ]
 
 
-ft.run(main)
+def load_books() -> list[Book]:
+    if not LIB_FILE.exists():
+        books = seed_books()
+        write_books(books)
+        return books
+    try:
+        raw = json.loads(LIB_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    books: list[Book] = []
+    for b in raw.get("books", []):
+        chapters = [
+            Chapter(
+                id=c.get("id") or uuid.uuid4().hex[:8],
+                title=c.get("title", "未命名章节"),
+                content=c.get("content", ""),
+                updated_at=c.get("updated_at", ""),
+            )
+            for c in b.get("chapters", [])
+        ]
+        books.append(
+            Book(
+                id=b.get("id") or uuid.uuid4().hex[:8],
+                title=b.get("title", "未命名"),
+                created_at=b.get("created_at", ""),
+                chapters=chapters,
+            )
+        )
+    return books
+
+
+def write_books(books: list[Book]) -> None:
+    payload = {"books": [asdict(b) for b in books]}
+    tmp = LIB_FILE.with_name(LIB_FILE.name + ".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, LIB_FILE)
+
+
+# ---------------------------------------------------------------- 界面
+
+class App:
+    def __init__(self, page: ft.Page):
+        self.page = page
+        self.books = load_books()
+        self.book: Book | None = None
+        self.chapter: Chapter | None = None
+        self.last_save = 0.0
+        self.status_text: ft.Text | None = None
+        self.count_text: ft.Text | None = None
+        self.chip_texts: dict[str, ft.Text] = {}
+        self.head_title: ft.Text | None = None
+        self.text_field: ft.TextField | None = None
+        # 光标位置：点快捷符号时插到这里。没收到过事件就插到末尾。
+        self.cursor: ft.TextSelection | None = None
+        # 正在由代码改写正文时，客户端回传的“文末光标”事件要忽略掉
+        self._writing_text = False
+        self.symbols: list[str] = load_symbols()
+
+    # ---------- 书架 ----------
+    def shelf(self) -> None:
+        page = self.page
+        self.book = None
+        self.chapter = None
+        self.head_title = None
+        self.text_field = None
+        self.cursor = None
+        page.controls.clear()
+        total = sum(word_count(c.content) for b in self.books for c in b.chapters)
+        header = ft.Column(
+            [
+                ft.Text("墨记", size=30, weight=ft.FontWeight.BOLD),
+                ft.Text(f"共 {len(self.books)} 本书 · {total} 字", size=13, color=ft.Colors.OUTLINE),
+            ],
+            spacing=2,
+        )
+        self.new_title = ft.TextField(
+            hint_text="新书名，例如：山海之间", expand=True, dense=True, text_size=15
+        )
+        new_row = ft.Row(
+            [self.new_title, ft.FilledButton("新建", on_click=self.create_book)], spacing=8
+        )
+
+        tiles = [self.book_tile(b) for b in self.books]
+        if tiles:
+            body = ft.ListView(tiles, spacing=10, expand=True)
+        else:
+            body = ft.Text("还没有书。在上面输入书名，点“新建”开始。", color=ft.Colors.OUTLINE)
+
+        page.add(header, new_row, body)
+        page.update()
+
+    def book_tile(self, book: Book) -> ft.Control:
+        words = sum(word_count(c.content) for c in book.chapters)
+        # 文字区域负责“打开这本书”，铅笔负责“改名”——分开绑事件，
+        # 免得点铅笔时又顺带把书打开。
+        return ft.Container(
+            content=ft.Row(
+                [
+                    ft.Container(
+                        content=ft.Column(
+                            [
+                                ft.Text(
+                                    book.title,
+                                    size=17,
+                                    weight=ft.FontWeight.W_600,
+                                    max_lines=1,
+                                    overflow=ft.TextOverflow.ELLIPSIS,
+                                ),
+                                ft.Text(
+                                    f"{len(book.chapters)} 章 · {words} 字",
+                                    size=12,
+                                    color=ft.Colors.OUTLINE,
+                                ),
+                            ],
+                            spacing=4,
+                        ),
+                        expand=True,
+                        on_click=lambda e, b=book: self.open_book(b),
+                    ),
+                    ft.IconButton(
+                        ft.Icons.EDIT,
+                        icon_size=18,
+                        tooltip="修改书名",
+                        on_click=lambda e, b=book: self.rename_book(b),
+                    ),
+                ],
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
+            padding=14,
+            border_radius=12,
+            bgcolor=ft.Colors.SURFACE_CONTAINER_HIGHEST,
+        )
+
+    def create_book(self, e=None) -> None:
+        title = (self.new_title.value or "").strip()
+        if not title:
+            return
+        book = Book(
+            id=uuid.uuid4().hex[:8],
+            title=title,
+            created_at=now_iso(),
+            chapters=[
+                Chapter(id=uuid.uuid4().hex[:8], title="第一章", content="", updated_at=now_iso())
+            ],
+        )
+        self.books.insert(0, book)
+        write_books(self.books)
+        self.open_book(book)
+
+    def rename_book(self, book: Book) -> None:
+        """弹窗改书名。书架、写作页都能进来，改完两边都刷新。"""
+        page = self.page
+        field = ft.TextField(value=book.title, autofocus=True, dense=True, label="书名", text_size=16)
+
+        def close(ev=None) -> None:
+            page.pop_dialog()
+            page.update()
+
+        def commit(ev=None) -> None:
+            new_title = (field.value or "").strip()
+            if new_title and new_title != book.title:
+                book.title = new_title
+                write_books(self.books)
+            page.pop_dialog()
+            if self.head_title is not None and self.book is book:
+                self.head_title.value = book.title
+                page.update()
+            else:
+                self.shelf()
+
+        field.on_submit = commit
+        dialog = ft.AlertDialog(
+            modal=True,
+            title=ft.Text("修改书名"),
+            content=field,
+            actions=[
+                ft.TextButton("取消", on_click=close),
+                ft.FilledButton("保存", on_click=commit),
+            ],
+        )
+        page.show_dialog(dialog)
+
+    def open_book(self, book: Book) -> None:
+        if not book.chapters:
+            book.chapters.append(
+                Chapter(id=uuid.uuid4().hex[:8], title="第一章", content="", updated_at=now_iso())
+            )
+            write_books(self.books)
+        self.book = book
+        self.chapter = book.chapters[0]
+        self.editor()
+
+    # ---------- 写作页 ----------
+    def editor(self) -> None:
+        page = self.page
+        page.controls.clear()
+        self.chip_texts = {}
+        self.last_save = time.time()
+        self.cursor = None
+        self._writing_text = False
+
+        self.head_title = ft.Text(
+            self.book.title,
+            size=18,
+            weight=ft.FontWeight.BOLD,
+            expand=True,
+            max_lines=1,
+            overflow=ft.TextOverflow.ELLIPSIS,
+        )
+        head = ft.Row(
+            [
+                ft.IconButton(ft.Icons.ARROW_BACK, tooltip="返回书架", on_click=self.go_back),
+                self.head_title,
+                ft.IconButton(
+                    ft.Icons.EDIT,
+                    icon_size=18,
+                    tooltip="修改书名",
+                    on_click=lambda e: self.rename_book(self.book),
+                ),
+            ],
+            spacing=0,
+        )
+        chips = ft.Row(
+            self.chapter_chips() + [ft.TextButton("＋ 章节", on_click=self.add_chapter)],
+            spacing=6,
+            scroll=ft.ScrollMode.AUTO,
+        )
+        self.title_field = ft.TextField(
+            value=self.chapter.title,
+            text_size=20,
+            dense=True,
+            border=ft.InputBorder.NONE,
+            on_change=self.title_changed,
+        )
+        # 快捷符号条：放在正文上方，不挡输入框，也不会被键盘顶掉
+        self.symbol_bar = ft.Column(self.symbol_rows(), spacing=6)
+        self.text_field = ft.TextField(
+            value=self.chapter.content,
+            multiline=True,
+            expand=True,
+            text_size=17,
+            border=ft.InputBorder.NONE,
+            hint_text="从这里开始写…",
+            on_change=self.text_changed,
+            on_selection_change=self.selection_changed,
+        )
+        self.count_text = ft.Text("", size=12, color=ft.Colors.OUTLINE)
+        self.status_text = ft.Text("自动保存已开启", size=12, color=ft.Colors.OUTLINE)
+        footer = ft.Row(
+            [self.count_text, self.status_text], alignment=ft.MainAxisAlignment.SPACE_BETWEEN
+        )
+
+        page.add(head, chips, self.title_field, self.symbol_bar, self.text_field, footer)
+        self.refresh_count()
+        page.update()
+
+    # ---------- 快捷符号 ----------
+    def symbol_rows(self) -> list[ft.Control]:
+        chips = [self.symbol_chip(s) for s in self.symbols]
+        chips.append(
+            ft.IconButton(
+                ft.Icons.TUNE,
+                icon_size=18,
+                tooltip="自定义这些符号",
+                on_click=self.edit_symbols,
+            )
+        )
+        rows: list[ft.Control] = []
+        per_row = 8
+        for i in range(0, len(chips), per_row):
+            rows.append(ft.Row(chips[i : i + per_row], spacing=6))
+        return rows
+
+    def symbol_chip(self, symbol: str) -> ft.Control:
+        return ft.Container(
+            content=ft.Text(symbol, size=15),
+            padding=ft.Padding.symmetric(horizontal=10, vertical=4),
+            border_radius=8,
+            bgcolor=ft.Colors.SURFACE_CONTAINER_HIGHEST,
+            on_click=lambda e, s=symbol: self.insert_symbol(s),
+        )
+
+    def selection_changed(self, e) -> None:
+        """记住光标/选区，点符号时才知道往哪儿插。"""
+        if self._writing_text:  # 是我们自己改的正文，不是用户挪的光标
+            return
+        selection = e.selection
+        if selection is None or not selection.is_valid:
+            return
+        self.cursor = selection
+
+    def insert_symbol(self, symbol: str) -> None:
+        field = self.text_field
+        if field is None or self.chapter is None:
+            return
+        value = field.value or ""
+        selection = self.cursor
+        if selection is None or not selection.is_valid:
+            start = end = len(value)
+        else:
+            start = min(max(selection.start, 0), len(value))
+            end = min(max(selection.end, 0), len(value))
+            if end < start:
+                start, end = end, start
+
+        new_value = value[:start] + symbol + value[end:]
+        caret = start + len(symbol)
+
+        self._writing_text = True
+        field.value = new_value
+        self.chapter.content = new_value
+        # 先自己记住新光标：客户端稍后会回传一个“文末光标”，别让它覆盖掉这里
+        self.cursor = ft.TextSelection(base_offset=caret, extent_offset=caret)
+        self.refresh_count()
+        self.save()
+        field.update()  # 只推正文，避免整页重排把视口一起带到底部
+        self.page.update()  # 字数、保存状态
+
+        # 光标要比正文晚一步到客户端。同一个更新里 value 和 selection 的先后顺序
+        # 并不确定，若光标先到，正文一刷新它就会被顶到文末——这就是“跳到最下面”。
+        try:
+            self.page.run_task(self._restore_caret, field, caret)
+        except Exception:
+            self._writing_text = False
+
+    async def _restore_caret(self, field: ft.TextField, caret: int) -> None:
+        try:
+            await asyncio.sleep(0.03)
+            if field is not self.text_field:
+                return
+            length = len(field.value or "")
+            caret = min(max(caret, 0), length)
+            field.selection = ft.TextSelection(base_offset=caret, extent_offset=caret)
+            field.update()
+            self.cursor = field.selection
+            try:
+                await field.focus()  # 保住输入焦点，可以接着打字
+            except Exception:
+                pass
+        finally:
+            self._writing_text = False
+
+    def edit_symbols(self, e=None) -> None:
+        """自定义符号：用户按空格分隔写一串，存到 settings.json。"""
+        page = self.page
+        field = ft.TextField(
+            value=" ".join(self.symbols),
+            multiline=True,
+            min_lines=2,
+            max_lines=6,
+            text_size=15,
+            hint_text="用空格隔开，例如：， 。 ！ ？ …",
+        )
+
+        def close(ev=None) -> None:
+            page.pop_dialog()
+            page.update()
+
+        def reset(ev=None) -> None:
+            field.value = " ".join(DEFAULT_SYMBOLS)
+            page.update()
+
+        def commit(ev=None) -> None:
+            parts = [p for p in re.split(r"\s+", field.value or "") if p]
+            # 去重但保留顺序，避免用户同一符号写两遍
+            seen: set[str] = set()
+            cleaned: list[str] = []
+            for p in parts:
+                if p not in seen:
+                    seen.add(p)
+                    cleaned.append(p)
+            if cleaned:
+                self.symbols = cleaned[:60]
+                save_symbols(self.symbols)
+            page.pop_dialog()
+            if self.chapter is not None:
+                self.save()
+                self.editor()
+            else:
+                self.shelf()
+
+        field.on_submit = commit
+        dialog = ft.AlertDialog(
+            modal=True,
+            title=ft.Text("自定义快捷符号"),
+            content=ft.Column(
+                [
+                    ft.Text("每个符号之间用空格隔开，可以写多个字符（如 ——）。", size=12, color=ft.Colors.OUTLINE),
+                    field,
+                ],
+                tight=True,
+                spacing=10,
+            ),
+            actions=[
+                ft.TextButton("恢复默认", on_click=reset),
+                ft.TextButton("取消", on_click=close),
+                ft.FilledButton("保存", on_click=commit),
+            ],
+        )
+        page.show_dialog(dialog)
+
+    def chapter_chips(self) -> list[ft.Control]:
+        chips: list[ft.Control] = []
+        for c in self.book.chapters:
+            selected = c.id == self.chapter.id
+            label = ft.Text(
+                c.title,
+                size=13,
+                color=ft.Colors.ON_PRIMARY if selected else ft.Colors.ON_SURFACE_VARIANT,
+            )
+            self.chip_texts[c.id] = label
+            chips.append(
+                ft.Container(
+                    content=label,
+                    padding=ft.Padding.symmetric(horizontal=12, vertical=6),
+                    border_radius=20,
+                    bgcolor=ft.Colors.PRIMARY if selected else ft.Colors.SURFACE_CONTAINER_HIGHEST,
+                    on_click=lambda e, ch=c: self.switch_chapter(ch),
+                )
+            )
+        return chips
+
+    def switch_chapter(self, chapter: Chapter) -> None:
+        if chapter.id == self.chapter.id:
+            return
+        self.save()
+        self.chapter = chapter
+        self.editor()
+
+    def add_chapter(self, e=None) -> None:
+        self.save()
+        chapter = Chapter(
+            id=uuid.uuid4().hex[:8],
+            title=f"第{len(self.book.chapters) + 1}章",
+            content="",
+            updated_at=now_iso(),
+        )
+        self.book.chapters.append(chapter)
+        self.chapter = chapter
+        write_books(self.books)
+        self.editor()
+
+    def title_changed(self, e) -> None:
+        self.chapter.title = e.control.value
+        label = self.chip_texts.get(self.chapter.id)
+        if label is not None:
+            label.value = e.control.value
+        if time.time() - self.last_save >= 1.5:
+            self.save()
+
+    def text_changed(self, e) -> None:
+        self.chapter.content = e.control.value
+        self.refresh_count()
+        if time.time() - self.last_save >= 1.5:
+            self.save()
+
+    def refresh_count(self) -> None:
+        if self.count_text is not None:
+            self.count_text.value = f"{word_count(self.chapter.content)} 字"
+
+    def save(self) -> None:
+        self.last_save = time.time()
+        self.chapter.updated_at = now_iso()
+        try:
+            write_books(self.books)
+            if self.status_text is not None:
+                self.status_text.value = "已保存 " + datetime.now().strftime("%H:%M:%S")
+        except Exception as ex:  # 保存失败要让人看见，而不是悄悄丢稿
+            if self.status_text is not None:
+                self.status_text.value = f"保存失败：{ex}"
+
+    def go_back(self, e=None) -> None:
+        self.save()
+        self.shelf()
+
+
+FONT_FAMILY = "app-cjk"
+FONT_ASSET = "fonts/simhei.ttf"
+ASSETS_DIR = Path(__file__).resolve().parent / "assets"
+
+
+def main(page: ft.Page) -> None:
+    page.title = "墨记 · 小说创作"
+    # 自带中文字体：网页版/安卓上系统不一定有中文字体，
+    # 不打包字体时文字会变成空白（图标能显示、字全丢）。
+    page.fonts = {FONT_FAMILY: FONT_ASSET}
+    page.theme = ft.Theme(font_family=FONT_FAMILY)
+    try:  # 桌面预览时用手机比例，安卓上会自动忽略
+        page.window.width = 400
+        page.window.height = 820
+    except Exception:
+        pass
+    App(page).shelf()
+
+
+def run() -> None:
+    ft.run(main, assets_dir=str(ASSETS_DIR))
+
+
+if __name__ == "__main__":
+    run()
