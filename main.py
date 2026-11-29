@@ -1,4 +1,9 @@
-"""墨记 —— 极简小说写作 App（预览版 v0.3）
+"""墨记 —— 极简小说写作 App（预览版 v0.4）
+
+v0.4 版面：
+- 整页放进安全区，顶部不再被状态栏压住、底部不再被手势条挡住
+- 快捷符号条按屏幕宽度自动折行，最多 3 行；装不下的仍可在顶部齿轮里编辑
+- 收紧间距（控件间隔 10→5、标题行 48→40 等），多一行符号也不挤掉正文
 
 v0.3 修正：
 - 点快捷符号后光标不再自己跳回文末，而是停在插入的符号后面
@@ -18,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import re
 import tempfile
@@ -28,6 +34,15 @@ from datetime import datetime
 from pathlib import Path
 
 import flet as ft
+
+
+# ---------------------------------------------------------------- 版面尺寸
+PAGE_PAD_H = 12        # 左右留白（上下留给安全区去避状态栏/手势条）
+GAP = 5                # 控件之间的纵向间隔，原来默认 10，太松
+SYMBOL_GAP = 5         # 符号 chip 之间的间隔
+SYMBOL_MAX_ROWS = 3    # 符号条最多 3 行，多出来的在顶部齿轮里编辑
+HEAD_H = 40            # 顶部标题行高度（IconButton 默认 48）
+CHIP_H = 34            # 章节条高度（TextButton 默认 40）
 
 
 # ---------------------------------------------------------------- 数据
@@ -196,6 +211,31 @@ class App:
         # 正在由代码改写正文时，客户端回传的“文末光标”事件要忽略掉
         self._writing_text = False
         self.symbols: list[str] = load_symbols()
+        self.symbol_box: ft.Control | None = None
+        self.toggle_button: ft.IconButton | None = None
+        self.symbols_collapsed = False
+        self._layout_width = 0.0
+
+    # ---------- 版面骨架 ----------
+    def _mount(self, body: ft.Control) -> None:
+        """把整页塞进安全区：上面避开状态栏，下面避开手势条和输入法。"""
+        page = self.page
+        page.controls.clear()
+        page.add(
+            ft.SafeArea(
+                content=ft.Container(
+                    content=body,
+                    padding=ft.Padding(left=PAGE_PAD_H, top=0, right=PAGE_PAD_H, bottom=0),
+                    expand=True,
+                ),
+                maintain_bottom_view_padding=True,
+                # 浏览器不报安全区时（返回 0）也能有一点呼吸空间；
+                # 真机上报了真实内边距时，会取两者中较大的那个
+                minimum_padding=ft.Padding(left=0, top=6, right=0, bottom=2),
+                expand=True,
+            )
+        )
+        page.update()
 
     # ---------- 书架 ----------
     def shelf(self) -> None:
@@ -227,8 +267,8 @@ class App:
         else:
             body = ft.Text("还没有书。在上面输入书名，点“新建”开始。", color=ft.Colors.OUTLINE)
 
-        page.add(header, new_row, body)
-        page.update()
+        self._mount(ft.Column([header, new_row, body], spacing=GAP + 4, expand=True,
+                              horizontal_alignment=ft.CrossAxisAlignment.STRETCH))
 
     def book_tile(self, book: Book) -> ft.Control:
         words = sum(word_count(c.content) for c in book.chapters)
@@ -350,20 +390,40 @@ class App:
         )
         head = ft.Row(
             [
-                ft.IconButton(ft.Icons.ARROW_BACK, tooltip="返回书架", on_click=self.go_back),
+                ft.IconButton(
+                    ft.Icons.ARROW_BACK,
+                    icon_size=20,
+                    height=HEAD_H,
+                    width=HEAD_H,
+                    tooltip="返回书架",
+                    on_click=self.go_back,
+                ),
                 self.head_title,
                 ft.IconButton(
                     ft.Icons.EDIT,
                     icon_size=18,
+                    height=HEAD_H,
+                    width=HEAD_H,
                     tooltip="修改书名",
                     on_click=lambda e: self.rename_book(self.book),
                 ),
+                # 齿轮放顶部、不进符号条：符号多到 3 行装不下时，
+                # 多出来的照样能在这里编辑和使用
+                ft.IconButton(
+                    ft.Icons.TUNE,
+                    icon_size=18,
+                    height=HEAD_H,
+                    width=HEAD_H,
+                    tooltip="自定义快捷符号",
+                    on_click=self.edit_symbols,
+                ),
             ],
             spacing=0,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
         )
         chips = ft.Row(
-            self.chapter_chips() + [ft.TextButton("＋ 章节", on_click=self.add_chapter)],
-            spacing=6,
+            self.chapter_chips() + [ft.TextButton("＋ 章节", height=CHIP_H, on_click=self.add_chapter)],
+            spacing=5,
             scroll=ft.ScrollMode.AUTO,
         )
         self.title_field = ft.TextField(
@@ -371,10 +431,11 @@ class App:
             text_size=20,
             dense=True,
             border=ft.InputBorder.NONE,
+            content_padding=ft.Padding(left=0, top=0, right=0, bottom=2),
             on_change=self.title_changed,
         )
-        # 快捷符号条：放在正文上方，不挡输入框，也不会被键盘顶掉
-        self.symbol_bar = ft.Column(self.symbol_rows(), spacing=6)
+        # 快捷符号条：最多 3 行、高度固定，输入法弹出时它只会把正文压矮，不会自己被顶掉
+        self.symbol_box = self.symbol_block()
         self.text_field = ft.TextField(
             value=self.chapter.content,
             multiline=True,
@@ -387,35 +448,97 @@ class App:
         )
         self.count_text = ft.Text("", size=12, color=ft.Colors.OUTLINE)
         self.status_text = ft.Text("自动保存已开启", size=12, color=ft.Colors.OUTLINE)
+        self.toggle_button = ft.IconButton(
+            ft.Icons.UNFOLD_LESS,
+            icon_size=16,
+            height=26,
+            width=26,
+            tooltip="收起符号条",
+            on_click=self.toggle_symbols,
+        )
         footer = ft.Row(
-            [self.count_text, self.status_text], alignment=ft.MainAxisAlignment.SPACE_BETWEEN
+            [self.count_text, ft.Container(expand=True), self.status_text, self.toggle_button],
+            spacing=6,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
         )
 
-        page.add(head, chips, self.title_field, self.symbol_bar, self.text_field, footer)
+        self._layout_width = float(getattr(page, "width", 0) or 0)
+        self._mount(
+            ft.Column(
+                [head, chips, self.title_field, self.symbol_box, self.text_field, footer],
+                spacing=GAP,
+                expand=True,
+                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+            )
+        )
         self.refresh_count()
         page.update()
 
     # ---------- 快捷符号 ----------
-    def symbol_rows(self) -> list[ft.Control]:
-        chips = [self.symbol_chip(s) for s in self.symbols]
-        chips.append(
-            ft.IconButton(
-                ft.Icons.TUNE,
-                icon_size=18,
-                tooltip="自定义这些符号",
-                on_click=self.edit_symbols,
-            )
+    def symbol_rows_data(self, avail: float) -> list[list[str]]:
+        """挑一种排法：行数尽量少、各行个数尽量平均，且每行都放得下。
+
+        Flet 里拿不到文字真实宽度，只能按字号估（中文标点约 15dp 一个，再多算 4dp）。
+        估宽故意偏保守：宁可少排一个，也不让它横向溢出手机边缘。
+        3 行还装不下时，最后几个符号不上屏，但照样能在顶部齿轮里编辑和使用。
+        """
+        symbols = list(self.symbols)
+        for count in range(len(symbols), 0, -1):
+            for rows in range(1, SYMBOL_MAX_ROWS + 1):
+                per = math.ceil(count / rows)
+                chunks = [symbols[i : i + per] for i in range(0, count, per)]
+                if len(chunks) != rows:
+                    continue
+                if all(self.row_fits(chunk, avail) for chunk in chunks):
+                    return chunks
+        return []
+
+    def row_fits(self, symbols: list[str], avail: float) -> bool:
+        width = sum(self.chip_width(s) for s in symbols) + SYMBOL_GAP * max(0, len(symbols) - 1)
+        return width <= avail
+
+    def symbol_block(self) -> ft.Control:
+        page = self.page
+        width = float(getattr(page, "width", 0) or 0) or 400.0
+        avail = max(160.0, width - 2 * PAGE_PAD_H - 6)
+        rows = self.symbol_rows_data(avail)
+        return ft.Column(
+            [ft.Row([self.symbol_chip(s) for s in row], spacing=SYMBOL_GAP) for row in rows],
+            spacing=SYMBOL_GAP,
+            visible=not self.symbols_collapsed,
         )
-        rows: list[ft.Control] = []
-        per_row = 8
-        for i in range(0, len(chips), per_row):
-            rows.append(ft.Row(chips[i : i + per_row], spacing=6))
-        return rows
+
+    @staticmethod
+    def chip_width(symbol: str) -> float:
+        """估一个符号 chip 的宽度：左右内边距 20 + 每个字符 15 + 4 余量。"""
+        return 20 + 15 * max(1, len(symbol)) + 4
+
+    def toggle_symbols(self, e=None) -> None:
+        """折叠/展开符号条，写作想要大画面时用。"""
+        self.symbols_collapsed = not self.symbols_collapsed
+        if self.symbol_box is not None:
+            self.symbol_box.visible = not self.symbols_collapsed
+        if self.toggle_button is not None:
+            self.toggle_button.icon = (
+                ft.Icons.UNFOLD_MORE if self.symbols_collapsed else ft.Icons.UNFOLD_LESS
+            )
+            self.toggle_button.tooltip = "展开符号条" if self.symbols_collapsed else "收起符号条"
+        self.page.update()
+
+    def on_resize(self, e=None) -> None:
+        """窗口/屏幕宽度变了（转屏、拖窗口）才重排，键盘弹出只改高度，不重建。"""
+        if self.chapter is None or self.text_field is None:
+            return
+        width = float(getattr(self.page, "width", 0) or 0)
+        if abs(width - self._layout_width) < 24:
+            return
+        self.save()
+        self.editor()
 
     def symbol_chip(self, symbol: str) -> ft.Control:
         return ft.Container(
             content=ft.Text(symbol, size=15),
-            padding=ft.Padding.symmetric(horizontal=10, vertical=4),
+            padding=ft.Padding.symmetric(horizontal=10, vertical=3),
             border_radius=8,
             bgcolor=ft.Colors.SURFACE_CONTAINER_HIGHEST,
             on_click=lambda e, s=symbol: self.insert_symbol(s),
@@ -626,12 +749,20 @@ def main(page: ft.Page) -> None:
     # 不打包字体时文字会变成空白（图标能显示、字全丢）。
     page.fonts = {FONT_FAMILY: FONT_ASSET}
     page.theme = ft.Theme(font_family=FONT_FAMILY)
+    # 上下留白交给 SafeArea，左右自己控制；控件间隔改由 Column 的 spacing 管
+    page.padding = 0
+    try:
+        page.spacing = 0
+    except Exception:
+        pass
     try:  # 桌面预览时用手机比例，安卓上会自动忽略
         page.window.width = 400
         page.window.height = 820
     except Exception:
         pass
-    App(page).shelf()
+    app = App(page)
+    page.on_resize = app.on_resize
+    app.shelf()
 
 
 def run() -> None:
