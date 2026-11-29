@@ -1,4 +1,16 @@
-"""墨记 —— 极简小说写作 App（预览版 v0.4）
+"""爽写 —— 极简小说写作 App（预览版 v0.7）
+
+v0.7 稳定性（正式使用前）：
+- 每次保存前把上一版 library.json 留成 library.json.bak；读到坏文件时先用备份恢复，
+  坏文件改名成“library.损坏-时间.json”留证，绝不静默覆盖
+- 关窗口 / 断开连接时再存一次，避免最后 1.5 秒内的输入丢掉
+
+v0.6 更名：
+- App 显示名从“墨记”改成“爽写”，桌面图标是 😋
+- 稿子目录仍沿用旧的 MoJiNovel，改名不影响已经写下的内容
+
+v0.5 新增：
+- 页脚加“整章首行缩进”按钮：确认后每段开头补两个全角空格，空行不动、已缩进的不会重复加
 
 v0.4 版面：
 - 整页放进安全区，顶部不再被状态栏压住、底部不再被手势条挡住
@@ -26,6 +38,7 @@ import json
 import math
 import os
 import re
+import shutil
 import tempfile
 import time
 import uuid
@@ -43,6 +56,9 @@ SYMBOL_GAP = 5         # 符号 chip 之间的间隔
 SYMBOL_MAX_ROWS = 3    # 符号条最多 3 行，多出来的在顶部齿轮里编辑
 HEAD_H = 40            # 顶部标题行高度（IconButton 默认 48）
 CHIP_H = 34            # 章节条高度（TextButton 默认 40）
+
+INDENT = "　　"         # 首行缩进用两个全角空格，中文排版惯例
+INDENT_CHARS = "　 \t"  # 判断“这行已经缩进过”时要清掉的前导空白
 
 
 # ---------------------------------------------------------------- 数据
@@ -91,6 +107,7 @@ def data_dir() -> Path:
 
 
 LIB_FILE = data_dir() / "library.json"
+LIB_BAK = LIB_FILE.with_name(LIB_FILE.name + ".bak")  # 上一版，防手滑/防坏文件
 SETTINGS_FILE = data_dir() / "settings.json"
 
 # 默认的快捷符号：中文写作最常用的标点
@@ -102,6 +119,31 @@ DEFAULT_SYMBOLS = [
 
 def word_count(text: str) -> int:
     return len(re.sub(r"\s", "", text or ""))
+
+
+def indent_paragraphs(text: str, caret: int = -1) -> tuple[str, int]:
+    """整章首行缩进：每个非空行开头补两个全角空格，空行原样保留。
+
+    已经缩进过的行会被规整成正好两个（而不是再加两个），所以点第二次不会有变化。
+    返回 (新正文, 新光标位置)；caret 传 -1 表示“没有光标”，新光标落在文末。
+    """
+    if not text:
+        return "", 0
+    lines = text.split("\n")
+    out: list[str] = []
+    caret_out = caret
+    pos = 0  # 当前行在旧正文里的起始下标
+    for line in lines:
+        body = line.lstrip(INDENT_CHARS)
+        new_line = INDENT + body if body else line
+        if 0 <= caret <= pos + len(line):
+            caret_out = caret + (len(new_line) - len(line))
+        out.append(new_line)
+        pos += len(line) + 1  # +1 是那个换行符
+    new_text = "\n".join(out)
+    if caret < 0:
+        return new_text, len(new_text)
+    return new_text, min(max(caret_out, 0), len(new_text))
 
 
 def load_symbols() -> list[str]:
@@ -154,15 +196,7 @@ def seed_books() -> list[Book]:
     ]
 
 
-def load_books() -> list[Book]:
-    if not LIB_FILE.exists():
-        books = seed_books()
-        write_books(books)
-        return books
-    try:
-        raw = json.loads(LIB_FILE.read_text(encoding="utf-8"))
-    except Exception:
-        return []
+def parse_books(raw: dict) -> list[Book]:
     books: list[Book] = []
     for b in raw.get("books", []):
         chapters = [
@@ -185,10 +219,44 @@ def load_books() -> list[Book]:
     return books
 
 
+def quarantine_lib() -> None:
+    """坏文件不删，改名留证——用户还有机会人工抢救。"""
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")  # 带微秒，连坏两次也不会撞名
+    try:
+        LIB_FILE.rename(LIB_FILE.with_name(f"library.损坏-{stamp}.json"))
+    except OSError:
+        pass
+
+
+def load_books() -> list[Book]:
+    if not LIB_FILE.exists():
+        books = seed_books()
+        write_books(books)
+        return books
+    try:
+        return parse_books(json.loads(LIB_FILE.read_text(encoding="utf-8")))
+    except Exception:
+        pass  # 读不出来就走下面的恢复流程，绝不直接返回空表覆盖掉
+    # 主文件坏了：先试上一版备份
+    try:
+        books = parse_books(json.loads(LIB_BAK.read_text(encoding="utf-8")))
+    except Exception:
+        books = []
+    quarantine_lib()
+    if books:
+        write_books(books)  # 备份内容写回成正常的主文件
+    return books
+
+
 def write_books(books: list[Book]) -> None:
     payload = {"books": [asdict(b) for b in books]}
     tmp = LIB_FILE.with_name(LIB_FILE.name + ".tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    if LIB_FILE.exists():
+        try:
+            shutil.copyfile(LIB_FILE, LIB_BAK)  # 替换前留上一版，防手滑
+        except OSError:
+            pass
     os.replace(tmp, LIB_FILE)
 
 
@@ -249,7 +317,7 @@ class App:
         total = sum(word_count(c.content) for b in self.books for c in b.chapters)
         header = ft.Column(
             [
-                ft.Text("墨记", size=30, weight=ft.FontWeight.BOLD),
+                ft.Text("爽写", size=30, weight=ft.FontWeight.BOLD),
                 ft.Text(f"共 {len(self.books)} 本书 · {total} 字", size=13, color=ft.Colors.OUTLINE),
             ],
             spacing=2,
@@ -448,6 +516,14 @@ class App:
         )
         self.count_text = ft.Text("", size=12, color=ft.Colors.OUTLINE)
         self.status_text = ft.Text("自动保存已开启", size=12, color=ft.Colors.OUTLINE)
+        self.indent_button = ft.IconButton(
+            ft.Icons.FORMAT_INDENT_INCREASE,
+            icon_size=16,
+            height=26,
+            width=26,
+            tooltip="整章首行缩进",
+            on_click=self.indent_chapter,
+        )
         self.toggle_button = ft.IconButton(
             ft.Icons.UNFOLD_LESS,
             icon_size=16,
@@ -457,7 +533,13 @@ class App:
             on_click=self.toggle_symbols,
         )
         footer = ft.Row(
-            [self.count_text, ft.Container(expand=True), self.status_text, self.toggle_button],
+            [
+                self.count_text,
+                ft.Container(expand=True),
+                self.status_text,
+                self.indent_button,
+                self.toggle_button,
+            ],
             spacing=6,
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
         )
@@ -567,8 +649,60 @@ class App:
             if end < start:
                 start, end = end, start
 
-        new_value = value[:start] + symbol + value[end:]
-        caret = start + len(symbol)
+        self._apply_content(value[:start] + symbol + value[end:], start + len(symbol))
+
+    # ---------- 整章首行缩进 ----------
+    def indent_chapter(self, e=None) -> None:
+        """页脚按钮：先问一句，确认了才动正文（整章一次性改，不好撤销）。"""
+        if self.chapter is None or self.text_field is None:
+            return
+        page = self.page
+
+        def close(ev=None) -> None:
+            page.pop_dialog()
+            page.update()
+
+        def confirm(ev=None) -> None:
+            close()
+            self.apply_indent()
+
+        page.show_dialog(
+            ft.AlertDialog(
+                modal=True,
+                title=ft.Text("首行缩进"),
+                content=ft.Text("是否将这一章进行首行缩进？\n每段开头加两个全角空格，空行不动。"),
+                actions=[
+                    ft.TextButton("取消", on_click=close),
+                    ft.FilledButton("是", on_click=confirm),
+                ],
+            )
+        )
+        page.update()
+
+    def apply_indent(self) -> None:
+        field = self.text_field
+        if field is None or self.chapter is None:
+            return
+        value = field.value or ""
+        caret = self.cursor.start if self.cursor is not None and self.cursor.is_valid else -1
+        new_value, new_caret = indent_paragraphs(value, caret)
+        if new_value == value:
+            self.status_text.value = "每段都已经缩进过了"
+            self.page.update()
+            return
+        changed = sum(
+            1 for old, new in zip(value.split("\n"), new_value.split("\n")) if old != new
+        )
+        self._apply_content(new_value, new_caret)
+        self.status_text.value = f"已缩进 {changed} 段"
+        self.page.update()
+
+    def _apply_content(self, new_value: str, caret: int) -> None:
+        """把新正文推给输入框并保住光标——点符号、整章缩进都走这里。"""
+        field = self.text_field
+        if field is None or self.chapter is None:
+            return
+        caret = max(0, min(caret, len(new_value)))
 
         self._writing_text = True
         field.value = new_value
@@ -737,6 +871,14 @@ class App:
         self.save()
         self.shelf()
 
+    def save_on_exit(self, e=None) -> None:
+        """关窗口 / 断连接时补存一次——自动保存有 1.5 秒节流，最后几个字别丢。"""
+        try:
+            if self.chapter is not None:
+                self.save()
+        except Exception:
+            pass
+
 
 FONT_FAMILY = "app-cjk"
 FONT_ASSET = "fonts/simhei.ttf"
@@ -744,7 +886,7 @@ ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 
 
 def main(page: ft.Page) -> None:
-    page.title = "墨记 · 小说创作"
+    page.title = "爽写 · 小说创作"
     # 自带中文字体：网页版/安卓上系统不一定有中文字体，
     # 不打包字体时文字会变成空白（图标能显示、字全丢）。
     page.fonts = {FONT_FAMILY: FONT_ASSET}
@@ -762,6 +904,11 @@ def main(page: ft.Page) -> None:
         pass
     app = App(page)
     page.on_resize = app.on_resize
+    try:  # 关窗口 / 手机端退出时补存一次
+        page.on_close = app.save_on_exit
+        page.on_disconnect = app.save_on_exit
+    except Exception:
+        pass
     app.shelf()
 
 

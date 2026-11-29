@@ -1,14 +1,14 @@
 [project]
-name = "myfirstapp"
-version = "1.0.0"
-description = "A minimal Flet app built into an Android APK with GitHub Actions"
+name = "shuangxie"
+version = "0.6.0"
+description = "爽写：极简小说写作 App（Flet + GitHub Actions 云打包 APK）"
 requires-python = ">=3.10"
 dependencies = ["flet"]
 
 [tool.flet]
 # 应用显示名称（手机桌面 / 任务栏上看到的名字）
-product = "MyFirstApp"
+product = "爽写"
 # 组织名，反向域名写法
 org = "com.example"
 # 安卓包名（唯一标识，发布后不能随便改）
-bundle_id = "com.example.myfirstapp"
+bundle_id = "com.example.shuangxie"
